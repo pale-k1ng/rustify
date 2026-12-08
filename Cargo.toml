@@ -1,0 +1,20 @@
+[package]
+name = "rustify"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Rust host for the Spotify XPUI web-player bundle"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+tiny_http = "0.12"
+mime_guess = "2"
+wry = "0.58.2"
+tao = "0.38.0"
+
+[dev-dependencies]
+sha2 = "0.10"
+ureq = "2"
+
+[profile.release]
+strip = "symbols"

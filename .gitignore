@@ -1,0 +1,9 @@
+# Proprietary Spotify bundle copied locally; never commit it.
+/assets/
+
+/target/
+*.pdb
+*.exe
+*.msi
+.DS_Store
+Thumbs.db

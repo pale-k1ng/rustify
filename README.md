@@ -78,3 +78,14 @@ Tests are skipped automatically when `assets/` is absent.
 <p align="center">
   <img src="https://www.x-cmd.com/draw/explore?type=bar&title=Commits+by+day&t=primer&unit=mg&labels=idle%2Cplaying&series=spotify%3A347%2C357&series=rustify%3A148%2C155" alt="Commits by day" />
 </p>
+
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=pale-k1ng%2Frustify&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=pale-k1ng/rustify&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=pale-k1ng/rustify&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=pale-k1ng/rustify&type=date&legend=top-left" />
+ </picture>
+</a>

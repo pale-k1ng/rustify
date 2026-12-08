@@ -1,0 +1,172 @@
+# M3 - authentication, Esperanto RPC map, playback/DRM findings
+
+Date: 2026-12-08. Artifact: SpotX-patched Spotify XPUI 1.2.70.4 desktop bundle
+(`xpui.js`, 8.1 MB minified, no sources). Shell under test: rustify M2/M3
+(WebView2 126 via wry, Windows 10.0.26200).
+
+## 1. Login / authentication
+
+### What the bundle actually implements
+
+`xpui.js` contains **no browser OAuth/PKCE flow** (no `code_verifier`,
+`code_challenge`, `grant_type=authorization_code` or `client_id` login
+constants). Account authentication is delegated to native host services over
+Esperanto:
+
+`spotify.desktop.login_esperanto.proto.DesktopLogin`
+
+| method | kind | meaning |
+| --- | --- | --- |
+| `LoginWithQRCode` | stream | phone-based QR login; native host drives login5 |
+| `LoginWithAccounts` | single | credentials/session import |
+| `LoginWithConnect` / `ApproveConnectLogin` | stream/single | connect-to-device flow |
+| `Logout` | single | clears session |
+| `GetSessionState` | single | `{hasActiveSession: bool, username: string}` |
+
+`spotify.authentication.login5.impl.proto.AccessTokenClient`
+
+| method | response |
+| --- | --- |
+| `GetToken` | `{token: {token, type, expiresAt}, error?}` |
+| `OnTokenCleared` | stream |
+| `OnPermanentError` | stream |
+
+Both are wrappers around Spotify's proprietary login5 stack (`login5` only
+appears as this service name; the protocol/endpoint/crypto live in native
+code, not the bundle).
+
+The only other account URL in the bundle is
+`sp://auth/v1/session_transfer_token` -> `accounts.spotify.com/login/ott/v2`,
+which converts an **already valid** token into a web session. It cannot mint
+a first token.
+
+### Conclusion (legitimate login)
+
+* There is no way to log in purely from XPUI content; the shipped client
+  always hands QR/credentials/session state to a native login5 implementation.
+* Reimplementing login5 requires Spotify client credentials and protocol
+  secrets that are not part of the bundle and must not be extracted or
+  embedded. **Blocked by design for a clean-room host.**
+* Implemented instead: a **runtime token bridge** so the user can supply a
+  token obtained with their own account through legitimate means.
+
+### Token bridge (implemented in M3)
+
+Environment variables, never written to disk and never committed:
+
+```
+RUSTIFY_SPOTIFY_TOKEN=<access token>          # required to act as a user
+RUSTIFY_SPOTIFY_USERNAME=<account username>   # optional, makes GetSessionState report a session
+```
+
+The init script answers `GetToken` with a protobuf
+`GetTokenResponse{ token{token, type:"Bearer", expiresAt{seconds}} }`
+(expiry = now + 1 h) and `GetSessionState` with
+`{hasActiveSession: true, username}`. When the variables are absent the host
+stays anonymous and behaviour is unchanged.
+
+Verified with a dummy (invalid) token: the dealer WebSocket now attempts
+`wss://dealer.g2.spotify.com/?access_token=<token>` and Spotify answers
+`HTTP Authentication failed; no valid credentials available` (401). The
+bridge is wired correctly; validity is decided by Spotify.
+
+Known limitation: the transport treats a repeated token as stale
+(`TransportError: Token provider returned the same token twice.`) and asks
+for renewal. An env-provided static token cannot be rotated; a session lasts
+one token lifetime and reconnect-after-expiry needs a new token/restart. A
+refresh hook (token file or IPC command) would be the next step if wanted.
+
+## 2. Esperanto RPC requirements (observed at bootstrap)
+
+80 calls, 45 distinct service/method pairs, captured from `__rustify_log`
+with a real window. Grouped by current host handling:
+
+### Answered with meaningful protobuf (implemented)
+
+| service/method | response |
+| --- | --- |
+| `DesktopPlatformInfo/GetPlatformInfo` | locale, platform, OS, device/installation ids, client version + int, capabilities |
+| `HostsProvider/host` | dealer `wss://dealer.g2.spotify.com:443`, otherwise `spclient.wg.spotify.com:443` |
+| `AccessTokenClient/getToken` | env token or empty |
+| `DesktopLogin/GetSessionState` | env username or empty |
+
+### Streams / notifications accepted and left open (no data)
+
+`onTokenCleared`, `ProductState/SubValues`, `Prefs/Sub`,
+`PubSub/addOnPushedMessageForIdent`, `PubSub/addOnNewConnectionID`,
+`YourLibraryService/StreamAll`, `ConnectService/State`, `Player/GetState`,
+`Player/GetError`, `Player/GetQueue`, `Scrobble/SubIncognitoMode`,
+`PlaylistDataService/Subscribe`, `Watchdog/Subscribe`,
+`CommonCapping/ObserveCapStateChanged`, `PlaybackService/SubPlaybackInfo`,
+`PlaybackService/SubVolume`, `DesktopUpdate/SubscribeStatus`,
+`DesktopAudioObserver/GetAudioOutputDevices`, `LocalFiles/SubscribeTracks`,
+`Offline/SubscribeError`, `Offline/SubscribeTotalProgress`,
+`DesktopNavigation/SubscribeNavigation`, `DesktopNavigation/SubscribeDeepLink`
+(23 streams). Real payloads are only needed once the app is authenticated and
+playback is active.
+
+### Still empty stubs (known gaps)
+
+`Prefs/Get`, `ProductState/GetValues`, `ProductState/PutOverridesValues`,
+`DesktopRemoteConfig/GetOverrides` (x2), `GetProperties`, `GetConfiguration`,
+`DesktopUpdateUi/UpdateTitlebarHeight`, `UpdateMenuState`,
+`DesktopWatchdog/Subscribe`, `DesktopLifecycle/NotifyViewLoaded`,
+`LocalListConfigService/Save`, `SuperConnect/CheckStudioInstalled`,
+`Automix/Get*Styles*` (4), `Ads/State` (`GetState`, `PutState`).
+
+`GetConfiguration`/`GetProperties` returning empty is visible in the console
+as `TypeError: Request URL cannot be blank.` for one HTTP request that expects
+an endpoint from remote config. Empty `ProductState` means the UI sees no
+entitlements even with a valid token.
+
+## 3. Playback without the original CEF host
+
+* The bundle contains the full Spotify **harmony** player
+  (`harmony-core-extension.player-router`, `core_extension_player`) including
+  EME: Widevine and PlayReady key systems, MSE, license requests
+  (`_extractPlayReadyChallenge`, widevine PSSH, `requestMediaKeySystemAccess`).
+* Measured in the rustify window (WebView2 126):
+
+| probe | result |
+| --- | --- |
+| `navigator.requestMediaKeySystemAccess` | present |
+| `com.widevine.alpha` | **supported** (software L3) |
+| `com.microsoft.playready` | **supported** |
+| `com.microsoft.playready.recommendation.hardware` | unavailable |
+| `MediaSource` | yes |
+
+* During startup the harmony video coordinator actually initialises and probes
+  PlayReady recommendations (WebView2 logs its standard PlayReady warnings).
+  So the player engine runs inside our WebView2; no CEF/native audio host is
+  strictly required for the web-player code path.
+* Therefore playback is **not blocked by DRM availability** on this machine -
+  Widevine L3 and PlayReady are available to WebView2. It is blocked by
+  **session auth and licensing**:
+  1. dealer transport + spclient calls need a valid access token (env bridge
+     exists; issuance is the login5 blocker above),
+  2. media URLs and license requests are account-scoped and go through
+     Spotify's services with that token,
+  3. product state (premium) comes from `ProductState`, which we stub.
+* With a valid user token and matching entitlements, the bundle's own harmony
+  player can in principle request a Widevine license from Spotify's license
+  server and decode in WebView2. Whether Spotify accepts a token minted for a
+  different client (web vs desktop client id) is untestable without a real
+  account token; the dealer 401 above is the gate that decides it.
+
+### Blocked by DRM specifically
+
+Nothing observed blocks decoding on this host: both CDMs are exposed. What
+remains proprietary is *authorization to decrypt*: Spotify's license server
+requires a valid, entitled session and the client id claims issued by login5.
+Without that, content keys are never delivered - this is the DRM-adjacent
+part that cannot be reimplemented or bypassed.
+
+## 4. Recommended next steps
+
+1. With a real user-supplied token (`RUSTIFY_SPOTIFY_TOKEN`), capture the
+   first dealer/spclient responses and check whether the UI leaves the error
+   boundary. This single test decides how far the token bridge goes.
+2. Implement `ProductState/GetValues` and `DesktopRemoteConfig` payloads from
+   captured real traffic (no entitlements faked).
+3. If renewal matters, add a token refresh hook (file watched or IPC command)
+   so long sessions can rotate tokens; keep all credentials outside the repo.

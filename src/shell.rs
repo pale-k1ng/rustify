@@ -44,8 +44,13 @@ pub fn run(opts: Options) -> ! {
         .parent()
         .map(|dir| dir.join("window-state.txt"));
     let mut context = WebContext::new(Some(opts.data_dir));
+    let session = SessionConfig::from_env();
+    if session.token.is_some() {
+        println!("rustify: using RUSTIFY_SPOTIFY_TOKEN from the environment (not persisted)");
+    }
+    let init_script = format!("{ESPERANTO_SHIM}\n{}", session.init_script());
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_initialization_script(ESPERANTO_SHIM)
+        .with_initialization_script(&init_script)
         .with_navigation_handler(|url| {
             url.starts_with("http://") || url.starts_with("https://") || url.starts_with("about:")
         })
@@ -186,6 +191,52 @@ fn focus_existing_window() {
     }
 }
 
+/// Optional account session supplied by the user at runtime through the
+/// environment. Nothing is written to disk or the repository; when absent the
+/// host behaves as an anonymous client (the status quo).
+struct SessionConfig {
+    token: Option<String>,
+    username: Option<String>,
+}
+
+impl SessionConfig {
+    fn from_env() -> Self {
+        fn read(name: &str) -> Option<String> {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        }
+        Self {
+            token: read("RUSTIFY_SPOTIFY_TOKEN"),
+            username: read("RUSTIFY_SPOTIFY_USERNAME"),
+        }
+    }
+
+    fn init_script(&self) -> String {
+        format!(
+            "window.__rustify_session = {{ token: {}, username: {} }};",
+            js_string(self.token.as_deref().unwrap_or("")),
+            js_string(self.username.as_deref().unwrap_or("")),
+        )
+    }
+}
+
+fn js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The XPUI bundle calls native CEF bindings that Spotify's desktop shell
 /// installs (`xpui.js` `EsperantoTransport`). Without them startup throws
 /// before rendering. The shim reports an unsupported transport so callers can
@@ -213,6 +264,18 @@ const ESPERANTO_SHIM: &str = r#"
   };
   const uint = (field, value) => [...tag(field, 0), ...varint(value)];
   const msg = (field, body) => [...tag(field, 2), ...varint(body.length), ...body];
+  const session = () => window.__rustify_session || {};
+  const tokenReply = () => {
+    const token = session().token;
+    if (!token) return [];
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const tokenMessage = [...str(1, token), ...str(2, "Bearer"), ...msg(3, uint(1, expiresAt))];
+    return msg(1, tokenMessage);
+  };
+  const sessionReply = () => {
+    const { username } = session();
+    return username ? [...uint(1, 1), ...str(2, username)] : [];
+  };
   const readString = (view, offset) => {
     const len = view.getInt32(offset, false);
     const bytes = new Uint8Array(view.buffer, view.byteOffset + offset + 4, len);
@@ -279,7 +342,9 @@ const ESPERANTO_SHIM: &str = r#"
         const serviceType = payload.length >= 2 && payload[0] === 0x08 ? payload[1] : 0;
         reply = hosts(serviceType);
       } else if (service.endsWith("AccessTokenClient") && method === "getToken") {
-        reply = [];
+        reply = tokenReply();
+      } else if (service.endsWith("DesktopLogin") && method === "GetSessionState") {
+        reply = sessionReply();
       }
     } catch (err) {
       label = "? decode:" + String(err);

@@ -81,3 +81,33 @@ Known issues:
 
 Next: M3 - end-to-end verification pass, gap report vs. the original artifact,
 release build, checkpoint tag.
+
+## M3 - auth, RPC map and playback/DRM investigation (done)
+
+Done:
+- token bridge: `RUSTIFY_SPOTIFY_TOKEN` / `RUSTIFY_SPOTIFY_USERNAME` answered
+  as real `GetToken` / `GetSessionState` protobuf (runtime only, never
+  persisted or committed)
+- captured the full bootstrap Esperanto set: 80 calls / 45 distinct methods;
+  see `docs/AUTH_AND_PLAYBACK.md`
+- confirmed the bundle has no browser OAuth/PKCE login; all auth is delegated
+  to native login5 (`DesktopLogin`, `AccessTokenClient`)
+- probed DRM in WebView2: Widevine L3 and PlayReady supported, harmony player
+  initialises and probes key systems
+
+Test results (2026-12-08):
+- `cargo build` clean, `cargo test` 6 unit + 8 integration pass
+- anonymous launch unchanged (error boundary at dealer token step)
+- launch with a dummy token: dealer connects to
+  `wss://dealer.g2.spotify.com/?access_token=...` and Spotify returns 401;
+  bridge verified up to the server check
+
+Known issues:
+- static env token cannot rotate; transport reports "same token twice" on
+  renewal
+- `DesktopRemoteConfig` / `ProductState` remain stubs; one HTTP request logs
+  "Request URL cannot be blank" without remote config
+- real-account verification not performed (no credentials available)
+
+Next: user-token end-to-end test, real `ProductState`/`DesktopRemoteConfig`
+payloads, optional refresh hook.

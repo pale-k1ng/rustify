@@ -45,6 +45,20 @@ powershell -ExecutionPolicy Bypass -File scripts/sync-assets.ps1
 scripts/sync-assets.sh
 ```
 
+## Runtime session token (optional)
+
+Spotify login itself is proprietary (native login5), so rustify accepts a
+token you supply at runtime - nothing is written to disk or the repository:
+
+```powershell
+$env:RUSTIFY_SPOTIFY_TOKEN = "<your access token>"
+$env:RUSTIFY_SPOTIFY_USERNAME = "<your username>"   # optional
+cargo run -- --root assets
+```
+
+Without it the app stays anonymous. See `docs/AUTH_AND_PLAYBACK.md` for the
+full auth, Esperanto RPC and playback/DRM investigation.
+
 ## Build and run
 
 ```bash

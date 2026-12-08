@@ -170,3 +170,52 @@ part that cannot be reimplemented or bypassed.
    captured real traffic (no entitlements faked).
 3. If renewal matters, add a token refresh hook (file watched or IPC command)
    so long sessions can rotate tokens; keep all credentials outside the repo.
+
+## 5. Captured request shapes (anonymous run, 2026-12-08)
+
+Captured through `window.__rustify_capture` in the shim (request payloads only;
+responses are host-supplied and cannot be seen without a native implementation).
+
+`ProductState/PutOverridesValues` - XPUI pushes premium UI strings before any
+auth happens:
+
+```
+"ads"="0", "catalogue"="premium", "product"="premium", "type"="premium",
+"name"="Spotify", "unrestricted"="1"
+```
+
+`ProductState/GetValues` and `SubValues` - empty request; the expected reply is
+the account's actual product state (host-side).
+
+`DesktopRemoteConfig/GetOverrides`, `GetProperties`, `GetConfiguration` - all
+empty requests. The host is expected to return cached remote-config values
+(including endpoints); our empty replies are why one request logs
+`Request URL cannot be blank`.
+
+`Prefs/Get` keys observed: `language`, `ui.miniplayer_auto_open_enabled`,
+`video.subtitles`, `app.browser.zoom-level`;
+`Prefs/Sub` keys: `ui.hide_hpto`, `app.browser.zoom-level`;
+`DesktopUpdateUi/UpdateTitlebarHeight`: field1 = 64;
+`DesktopUpdateUi/UpdateMenuState`: nested {field1, field2} enum pair.
+
+## 6. Real-token validation procedure (safe)
+
+The bridge reads the token only from the process environment
+(`RUSTIFY_SPOTIFY_TOKEN`, optional `RUSTIFY_SPOTIFY_USERNAME`). It is printed
+nowhere: startup reports only that a token is configured.
+
+1. Put a token for your own account in the **User** environment:
+   `setx RUSTIFY_SPOTIFY_TOKEN "<token>"` (new shells only; rustify reads the
+   process environment).
+2. Start rustify once with WebView2 remote debugging:
+   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`
+3. After ~16 s, read state without echoing secrets:
+   - `node target/calls.mjs` - Esperanto call counts,
+   - `node target/state.mjs` - visible UI text and last calls,
+   - `node target/pull-rpc.mjs` - ProductState/RemoteConfig requests.
+4. Interpretation: dealer success is visible as the error boundary
+   disappearing / no `Transport authentication failed` retries; a rejected
+   token shows WebView2's `HTTP Authentication failed` on the dealer socket.
+
+Diagnostics that print network URLs pass through `access_token=<redacted>`.
+CDP debugging is opt-in per launch and never persisted.

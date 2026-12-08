@@ -247,6 +247,15 @@ const ESPERANTO_SHIM: &str = r#"
   window.__rustify_init = "ok";
   window.__rustify_calls = 0;
   window.__rustify_log = [];
+  window.__rustify_capture = [];
+  const capturedServices = ["ProductState", "DesktopRemoteConfig", "DesktopUpdateUi", "Prefs"];
+  const toBase64 = (bytes) => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(out);
+  };
   if (window.executeEsperantoCall) return;
   let seq = 0;
 
@@ -335,6 +344,18 @@ const ESPERANTO_SHIM: &str = r#"
       const payloadLen = view.getInt32(afterMethod, false);
       const payload = new Uint8Array(bytes.buffer, bytes.byteOffset + afterMethod + 4, payloadLen);
       label = service + "/" + method + (persistent ? " (stream)" : "");
+
+      if (window.__rustify_capture.length < 200) {
+        const short = service.slice(service.lastIndexOf(".") + 1);
+        if (capturedServices.includes(short)) {
+          window.__rustify_capture.push({
+            label,
+            at: Date.now(),
+            length: payload.length,
+            payload: toBase64(payload.slice(0, 8192)),
+          });
+        }
+      }
 
       if (service.endsWith("DesktopPlatformInfo") && method === "GetPlatformInfo") {
         reply = platformInfo;

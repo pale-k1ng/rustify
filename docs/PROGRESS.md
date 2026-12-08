@@ -111,3 +111,16 @@ Known issues:
 
 Next: user-token end-to-end test, real `ProductState`/`DesktopRemoteConfig`
 payloads, optional refresh hook.
+
+## M3a - token test prep and RPC payload capture (done)
+
+Done:
+- shim records ProductState/DesktopRemoteConfig/DesktopUpdateUi/Prefs request
+  payloads in memory (`window.__rustify_capture`, capped, never persisted)
+- decoded captured requests; documented in `docs/AUTH_AND_PLAYBACK.md` section 5
+- token hygiene: only presence is logged; diagnostics redact `access_token`;
+  CDP is opt-in per launch
+
+Test results (2026-12-08):
+- build clean; capture dry-run with a dummy token and anonymous mode
+- pending: real-token dealer test (no token supplied to the session yet)

@@ -51,3 +51,12 @@ Tests are skipped automatically when `assets/` is absent.
 - `src/main.rs` - entry point
 - `tests/serve.rs` - HTTP conformance and byte-fidelity tests
 - `docs/PROGRESS.md` - milestone log, test results, known issues
+
+
+
+## palce holder not real stuff
+
+
+<p align="center">
+  <img src="https://www.x-cmd.com/draw/explore?type=bar&title=Commits+by+day&t=primer&unit=mg&labels=idle%2Cplaying&series=spotify%3A347%2C357&series=rustify%3A148%2C155" alt="Commits by day" />
+</p>

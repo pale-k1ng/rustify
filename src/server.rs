@@ -73,10 +73,9 @@ pub fn spawn(cfg: Config) -> io::Result<RunningServer> {
         Server::http("127.0.0.1:0")
             .map_err(|err| io::Error::new(io::ErrorKind::AddrNotAvailable, err.to_string()))?,
     );
-    let addr = server
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "server is not bound to IP"))?;
+    let addr = server.server_addr().to_ip().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "server is not bound to IP")
+    })?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let cfg = Arc::new(cfg);
@@ -173,7 +172,10 @@ fn resolve_route(url_path: &str, root: &Path) -> Result<Route, ()> {
     let mut candidate = root.to_path_buf();
     for part in &components {
         if Path::new(part).components().count() != 1
-            || !matches!(Path::new(part).components().next(), Some(Component::Normal(_)))
+            || !matches!(
+                Path::new(part).components().next(),
+                Some(Component::Normal(_))
+            )
         {
             return Ok(Route::BadRequest);
         }
@@ -289,10 +291,8 @@ fn serve_file(
     }
 
     if head_only {
-        let response = Response::empty(StatusCode(status)).with_header(header(
-            "Content-Type",
-            &content_type,
-        ));
+        let response =
+            Response::empty(StatusCode(status)).with_header(header("Content-Type", &content_type));
         let mut response = response;
         for extra in headers.into_iter().skip(1) {
             response.add_header(extra);

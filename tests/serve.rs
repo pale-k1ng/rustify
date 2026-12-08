@@ -104,7 +104,10 @@ fn serves_large_bundle_byte_identical() {
 #[test]
 fn serves_helper_scripts_byte_identical() {
     let Some(h) = start() else { return };
-    for name in ["spotx-helper/checkVersion.js", "spotx-helper/sectionBlock.js"] {
+    for name in [
+        "spotx-helper/checkVersion.js",
+        "spotx-helper/sectionBlock.js",
+    ] {
         let (status, _, body) = get(&format!("{}/{}", h.base, name));
         assert_eq!(status, 200, "{name}");
         let expected = std::fs::read(asset_root().unwrap().join(name)).unwrap();
@@ -122,7 +125,11 @@ fn serves_fonts_and_locales() {
     ] {
         let (status, headers, body) = get(&format!("{}/{}", h.base, name));
         assert_eq!(status, 200, "{name}");
-        assert_eq!(header(&headers, "content-type").unwrap_or(""), content_type, "{name}");
+        assert_eq!(
+            header(&headers, "content-type").unwrap_or(""),
+            content_type,
+            "{name}"
+        );
         let expected = std::fs::read(asset_root().unwrap().join(name)).unwrap();
         assert_eq!(sha256(&body), sha256(&expected), "{name}");
     }

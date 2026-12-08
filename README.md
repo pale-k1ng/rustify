@@ -7,8 +7,23 @@ The original artifact is a shipped, minified web bundle (not source code).
 
 - serves every XPUI asset byte-for-byte with correct MIME types, ETag
   revalidation, HTTP range support and SPA fallback
-- (next milestones) reproduces the local host endpoints and opens the UI in a
-  WebView2 window with a Spotify desktop user agent
+- opens the UI in a WebView2 window (tao + wry) with a persistent profile,
+  the Spotify desktop user agent, an Esperanto bridge shim, window-state
+  persistence, single-instance enforcement and external links in the browser
+- ships with its own icon and uses the name `rustify` throughout (window
+  title, process, resources); the Spotify desktop UA string is retained only
+  because `xpui.js` requires it to select the desktop code path
+
+## Current status
+
+The shell boots, serves the bundle and completes the native-service handshake
+(`DesktopPlatformInfo`, `HostsProvider`, device/prefs stubs). The player then
+stops at its own error boundary with `TransportError: Token is currently
+unavailable.` because the dealer transport needs a genuine Spotify access token
+(login5). Full parity (login, browse, playback) requires Spotify's proprietary
+authentication and DRM and is out of scope; see the gap report in
+`docs/PROGRESS.md`.
+
 
 ## Scope and limitations
 
@@ -33,8 +48,9 @@ scripts/sync-assets.sh
 ## Build and run
 
 ```bash
-cargo run -- --root assets
-# http://127.0.0.1:<port>/
+cargo run -- --root assets   # opens the rustify window
+cargo run -- --root assets --web-mode   # serve only
+cargo run -- --root assets --no-window  # serve only
 ```
 
 ## Tests
@@ -48,7 +64,9 @@ Tests are skipped automatically when `assets/` is absent.
 ## Layout
 
 - `src/server.rs` - static asset server
+- `src/shell.rs` - WebView2 shell, Esperanto shim, single instance, window state
 - `src/main.rs` - entry point
+- `res/secret-icon.ico` - application/window icon
 - `tests/serve.rs` - HTTP conformance and byte-fidelity tests
 - `docs/PROGRESS.md` - milestone log, test results, known issues
 

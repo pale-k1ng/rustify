@@ -3,33 +3,66 @@ use std::io;
 use std::path::PathBuf;
 
 use rustify::server::{self, Config};
+use rustify::shell;
 
 fn main() -> io::Result<()> {
-    let root = parse_args()?;
-    let cfg = Config::new(root)?;
+    let opts = parse_args()?;
+
+    let instance = shell::acquire_single_instance();
+    if instance.is_none() {
+        println!("rustify is already running; brought the existing window to the front.");
+        return Ok(());
+    }
+
+    let cfg = Config::new(opts.root)?;
     let running = server::spawn(cfg)?;
     println!("rustify serving {}", running.url());
-    println!("Press Ctrl+C to stop.");
-    loop {
-        std::thread::park();
+
+    if opts.no_window {
+        println!(
+            "Static mode: open {} in a browser. Press Ctrl+C to stop.",
+            running.url()
+        );
+        loop {
+            std::thread::park();
+        }
     }
+
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir)?;
+    shell::run(shell::Options {
+        url: running.url(),
+        desktop_mode: opts.desktop_mode,
+        data_dir,
+    })
 }
 
-fn parse_args() -> io::Result<PathBuf> {
+struct Args {
+    root: PathBuf,
+    no_window: bool,
+    desktop_mode: bool,
+}
+
+fn parse_args() -> io::Result<Args> {
     let mut args = env::args().skip(1);
     let mut root = env::var_os("RUSTIFY_ASSET_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("assets"));
+    let mut no_window = false;
+    let mut desktop_mode = true;
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--root needs a path"))?;
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--root needs a path")
+                })?;
                 root = PathBuf::from(value);
             }
+            "--no-window" => no_window = true,
+            "--web-mode" => desktop_mode = false,
             "-h" | "--help" => {
-                println!("usage: rustify [--root <asset-dir>]");
+                println!("usage: rustify [--root <asset-dir>] [--no-window] [--web-mode]");
                 std::process::exit(0);
             }
             other => {
@@ -40,5 +73,16 @@ fn parse_args() -> io::Result<PathBuf> {
             }
         }
     }
-    Ok(root)
+    Ok(Args {
+        root,
+        no_window,
+        desktop_mode,
+    })
+}
+
+fn data_dir() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("rustify").join("webview2")
 }

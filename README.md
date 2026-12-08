@@ -17,11 +17,12 @@ The original artifact is a shipped, minified web bundle (not source code).
 ## Current status
 
 The shell boots, serves the bundle and completes the native-service handshake
-(`DesktopPlatformInfo`, `HostsProvider`, device/prefs stubs). The player then
-stops at its own error boundary with `TransportError: Token is currently
-unavailable.` because the dealer transport needs a genuine Spotify access token
-(login5). Full parity (login, browse, playback) requires Spotify's proprietary
-authentication and DRM and is out of scope; see the gap report in
+(`DesktopPlatformInfo`, `HostsProvider`, device/prefs stubs). Requests go out
+through WebView2's own network stack, so Spotify endpoints are reached exactly
+as the original desktop host reaches them. The player then stops at its own
+error boundary because the dealer transport needs a genuine Spotify access
+token (login5). Full parity (login, browse, playback) requires Spotify's
+proprietary authentication and DRM and is out of scope; see the gap report in
 `docs/PROGRESS.md`.
 
 
@@ -56,8 +57,19 @@ $env:RUSTIFY_SPOTIFY_USERNAME = "<your username>"   # optional
 cargo run -- --root assets
 ```
 
+Spotify access tokens expire after about an hour, so for a longer session keep
+the token in a file and point rustify at it (also never committed):
+
+```powershell
+$env:RUSTIFY_SPOTIFY_TOKEN_FILE = "$env:TEMP\spotify-token.txt"
+cargo run -- --root assets
+```
+
 Without it the app stays anonymous. See `docs/AUTH_AND_PLAYBACK.md` for the
 full auth, Esperanto RPC and playback/DRM investigation.
+
+Set `RUSTIFY_PROXY=1` to route Spotify calls through the built-in loopback
+proxy instead of the direct WebView2 network path.
 
 ## Build and run
 

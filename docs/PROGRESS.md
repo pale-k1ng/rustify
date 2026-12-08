@@ -146,3 +146,31 @@ Known issues:
   local proxy
 - DesktopRemoteConfig/ProductState stubs and the event-bus `send` errors remain
 - dealer acceptance inferred, not proven (no shell-level confirmation)
+
+## M3c - direct WebView networking (done)
+
+Done:
+- loopback proxy (`/__proxy/{spclient,api,partner}/...`) implemented and kept
+  behind `RUSTIFY_PROXY=1`; it removed CORS but Spotify's edge intermittently
+  returns Google-frontend 403 pages to non-browser TLS clients (ureq), so it
+  is not the default path
+- default mode now sends requests directly through WebView2's network stack
+  (`--disable-web-security`, separate `webview2-direct` profile) so Spotify
+  sees a genuine Chrome client and browser CORS stops applying; this matches
+  how the original desktop host behaves
+- token can also be read from `RUSTIFY_SPOTIFY_TOKEN_FILE` for easy refresh
+- confirmed token expiry is the only auth blocker: inside the page (Chrome
+  stack) `/v1/me` returns 401 and the dealer rejects the token, so the
+  environment token is stale
+
+Test results (2026-12-08):
+- build clean; direct-mode token run: no CORS errors remain, dealer reaches
+  Spotify and fails on credentials ("HTTP Authentication failed"), UI still
+  at error boundary
+- CDP probe (status codes only): me=401 with and without auth, spclient=401 -
+  host networking verified, token expired
+
+Known issues:
+- needs a freshly issued access token (~1 h lifetime) to proceed
+- `this.send is not a function`, UNKNOWN_OWNER event rejections, one 405 from
+  a local request, ProductState/RemoteConfig read stubs still open

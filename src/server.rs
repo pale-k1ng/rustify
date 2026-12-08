@@ -138,6 +138,9 @@ enum Route {
 }
 
 fn dispatch(request: Request, cfg: &Config) -> io::Result<()> {
+    if request.url().starts_with("/__proxy/") {
+        return handle_proxy(request);
+    }
     let method = request.method().clone();
     if !(method == Method::Get || method == Method::Head) {
         return respond_text(request, 405, "method not allowed");
@@ -159,6 +162,116 @@ fn dispatch(request: Request, cfg: &Config) -> io::Result<()> {
         Route::NotFound => respond_text(request, 404, "not found"),
         Route::BadRequest => respond_text(request, 400, "bad request"),
     }
+}
+
+fn handle_proxy(mut request: Request) -> io::Result<()> {
+    let raw_url = request.url().to_string();
+    let Some((host, rest)) = proxy_target(&raw_url) else {
+        return respond_text(request, 404, "unknown proxy target");
+    };
+    if rest.is_empty()
+        || rest.contains(['\r', '\n', ' '])
+        || rest.to_ascii_lowercase().contains("..")
+    {
+        return respond_text(request, 400, "bad request");
+    }
+    let target = format!("https://{host}/{rest}");
+
+    let mut body = Vec::new();
+    request
+        .as_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut body)?;
+
+    let method = request.method().as_str().to_string();
+    let mut upstream = proxy_agent().request(&method, &target);
+    for header in request.headers() {
+        let name = header.field.as_str().as_str();
+        if is_hop_header(name) {
+            continue;
+        }
+        upstream = upstream.set(name, header.value.as_str());
+    }
+
+    let result = if matches!(method.as_str(), "GET" | "HEAD" | "DELETE" | "OPTIONS") && body.is_empty()
+    {
+        upstream.call()
+    } else {
+        upstream.send_bytes(&body)
+    };
+    let response = match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(err) => {
+            eprintln!("proxy request to {host} failed: {err}");
+            return respond_text(request, 502, "upstream error");
+        }
+    };
+
+    let status = response.status();
+    let length = response
+        .header("content-length")
+        .and_then(|value| value.parse::<usize>().ok());
+    let mut headers = Vec::new();
+    for name in response.headers_names() {
+        if is_hop_header(&name) || name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let value = response.header(&name).unwrap_or("");
+        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            headers.push(header);
+        }
+    }
+
+    let reply = Response::new(StatusCode(status), headers, response.into_reader(), length, None);
+    request.respond(reply)
+}
+
+/// Loopback proxy for Spotify endpoints that the bundle calls with browser
+/// fetch/XHR. The page origin is `http://127.0.0.1:<port>`, so the upstream
+/// hosts are reached through this same-origin path; the page's own headers
+/// (including its bearer token) are forwarded unchanged.
+fn proxy_target(url: &str) -> Option<(&'static str, &str)> {
+    const PREFIXES: [(&str, &str); 3] = [
+        ("/__proxy/spclient/", "spclient.wg.spotify.com"),
+        ("/__proxy/api/", "api.spotify.com"),
+        ("/__proxy/partner/", "api-partner.spotify.com"),
+    ];
+    for (prefix, host) in PREFIXES {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return Some((host, rest));
+        }
+    }
+    None
+}
+
+fn is_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "accept-encoding"
+            | "origin"
+            | "referer"
+            | "expect"
+            | "upgrade"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+    ) || name.to_ascii_lowercase().starts_with("proxy-")
+}
+
+fn proxy_agent() -> &'static ureq::Agent {
+    use std::sync::OnceLock;
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_write(Duration::from_secs(30))
+            .timeout_read(Duration::from_secs(90))
+            .build()
+    })
 }
 
 /// Resolve a request path to a route inside `root`.

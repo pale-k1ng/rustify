@@ -8,6 +8,8 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
 
 pub struct Options {
     pub url: String,
@@ -43,14 +45,39 @@ pub fn run(opts: Options) -> ! {
         .data_dir
         .parent()
         .map(|dir| dir.join("window-state.txt"));
-    let mut context = WebContext::new(Some(opts.data_dir));
     let session = SessionConfig::from_env();
     if session.token.is_some() {
-        println!("rustify: using RUSTIFY_SPOTIFY_TOKEN from the environment (not persisted)");
+        println!("rustify: spotify session loaded from the environment (not persisted)");
     }
-    let init_script = format!("{ESPERANTO_SHIM}\n{}", session.init_script());
+    // Direct mode (default): requests leave through WebView2's own network
+    // stack with web security off, so Spotify endpoints see a Chrome client
+    // and browser CORS no longer applies. Spotify's edge rejects
+    // non-browser TLS clients (Google frontend 403s), which makes a native
+    // HTTP proxy unreliable. RUSTIFY_PROXY=1 restores the loopback proxy.
+    let use_proxy = std::env::var("RUSTIFY_PROXY")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let profile_dir = if use_proxy {
+        opts.data_dir.clone()
+    } else {
+        opts.data_dir.with_file_name("webview2-direct")
+    };
+    let mut context = WebContext::new(Some(profile_dir));
+    let mut init_script = format!("{ESPERANTO_SHIM}\n{}", session.init_script());
+    if use_proxy {
+        init_script.push_str(PROXY_SHIM);
+    }
+    let browser_args = if use_proxy {
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --autoplay-policy=no-user-gesture-required"
+    } else {
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --autoplay-policy=no-user-gesture-required \
+         --disable-web-security --disable-site-isolation-trials"
+    };
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(&init_script)
+        .with_additional_browser_args(browser_args)
         .with_navigation_handler(|url| {
             url.starts_with("http://") || url.starts_with("https://") || url.starts_with("about:")
         })
@@ -207,8 +234,14 @@ impl SessionConfig {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         }
+        let token = read("RUSTIFY_SPOTIFY_TOKEN").or_else(|| {
+            let path = read("RUSTIFY_SPOTIFY_TOKEN_FILE")?;
+            let text = fs::read_to_string(path).ok()?;
+            let token = text.trim().to_string();
+            (!token.is_empty()).then_some(token)
+        });
         Self {
-            token: read("RUSTIFY_SPOTIFY_TOKEN"),
+            token,
             username: read("RUSTIFY_SPOTIFY_USERNAME"),
         }
     }
@@ -236,6 +269,51 @@ fn js_string(value: &str) -> String {
     out.push('"');
     out
 }
+
+/// Routes Spotify HTTP endpoints through the loopback proxy. A native host
+/// talks to these endpoints without CORS; the WebView page cannot, so the
+/// requests are rewritten to the same-origin `/__proxy/...` paths served by
+/// `server.rs`. The page's headers (including its bearer token) are forwarded
+/// unchanged; nothing is logged.
+const PROXY_SHIM: &str = r#"
+(() => {
+  const routes = [
+    ["https://spclient.wg.spotify.com/", "/__proxy/spclient/"],
+    ["https://api.spotify.com/", "/__proxy/api/"],
+    ["https://api-partner.spotify.com/", "/__proxy/partner/"],
+  ];
+  const rewrite = (url) => {
+    if (typeof url !== "string") return null;
+    for (const [remote, local] of routes) {
+      if (url.startsWith(remote)) return location.origin + local + url.slice(remote.length);
+    }
+    return null;
+  };
+  const originalFetch = window.fetch;
+  if (originalFetch) {
+    window.fetch = function (input, init) {
+      try {
+        if (typeof input === "string") {
+          const swapped = rewrite(input);
+          if (swapped) return originalFetch.call(this, swapped, init);
+        } else if (input instanceof Request) {
+          const swapped = rewrite(input.url);
+          if (swapped) return originalFetch.call(this, new Request(swapped, input));
+        }
+      } catch (_) {}
+      return originalFetch.call(this, input, init);
+    };
+  }
+  const originalOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    try {
+      const swapped = typeof url === "string" ? rewrite(url) : null;
+      if (swapped) url = swapped;
+    } catch (_) {}
+    return originalOpen.call(this, method, url, ...rest);
+  };
+})();
+"#;
 
 /// The XPUI bundle calls native CEF bindings that Spotify's desktop shell
 /// installs (`xpui.js` `EsperantoTransport`). Without them startup throws

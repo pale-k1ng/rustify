@@ -44,6 +44,11 @@ impl Config {
     }
 }
 
+fn bind(port: u16) -> io::Result<Server> {
+    Server::http(format!("127.0.0.1:{port}"))
+        .map_err(|err| io::Error::new(io::ErrorKind::AddrInUse, err.to_string()))
+}
+
 pub struct RunningServer {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -69,10 +74,25 @@ impl Drop for RunningServer {
 
 /// Start the asset server on an ephemeral loopback port.
 pub fn spawn(cfg: Config) -> io::Result<RunningServer> {
-    let server = Arc::new(
-        Server::http("127.0.0.1:0")
-            .map_err(|err| io::Error::new(io::ErrorKind::AddrNotAvailable, err.to_string()))?,
-    );
+    spawn_on(cfg, 0)
+}
+
+/// Start on a preferred loopback port. A stable port keeps the page origin
+/// constant across launches so WebView2's HTTP cache cannot serve responses
+/// whose CORS headers were minted for a previous origin; if the port is taken
+/// we fall back to an ephemeral one.
+pub fn spawn_on(cfg: Config, preferred_port: u16) -> io::Result<RunningServer> {
+    let server = match bind(preferred_port) {
+        Ok(server) => server,
+        Err(err) if preferred_port != 0 => {
+            eprintln!(
+                "rustify: port {preferred_port} unavailable ({err}); using an ephemeral port"
+            );
+            bind(0)?
+        }
+        Err(err) => return Err(err),
+    };
+    let server = Arc::new(server);
     let addr = server.server_addr().to_ip().ok_or_else(|| {
         io::Error::new(io::ErrorKind::AddrNotAvailable, "server is not bound to IP")
     })?;

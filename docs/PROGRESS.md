@@ -124,3 +124,25 @@ Done:
 Test results (2026-12-08):
 - build clean; capture dry-run with a dummy token and anonymous mode
 - pending: real-token dealer test (no token supplied to the session yet)
+
+## M3b - real-token test and stable port (done)
+
+Done:
+- stable default loopback port 20518 (`--port` to override, ephemeral fallback
+  when occupied) so WebView2's cached CORS headers cannot outlive an origin
+- ran the real-token validation: token read from the environment only, never
+  printed or committed
+- dealer 401 loop disappeared; failure moved to spclient CORS preflight
+- documented remaining failures and the loopback-proxy recommendation in
+  `docs/AUTH_AND_PLAYBACK.md` section 7
+
+Test results (2026-12-08):
+- build/clippy clean; 6 unit + 8 integration tests pass
+- token run: 76 Esperanto calls, getToken called twice (no renewal storm),
+  UI still at error boundary (screenshot `target/token-shot4.png`)
+
+Known issues:
+- spclient preflight from the loopback origin is rejected (405/CORS); needs a
+  local proxy
+- DesktopRemoteConfig/ProductState stubs and the event-bus `send` errors remain
+- dealer acceptance inferred, not proven (no shell-level confirmation)

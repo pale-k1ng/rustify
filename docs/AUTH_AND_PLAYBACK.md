@@ -219,3 +219,45 @@ nowhere: startup reports only that a token is configured.
 
 Diagnostics that print network URLs pass through `access_token=<redacted>`.
 CDP debugging is opt-in per launch and never persisted.
+
+## 7. Real-token test results (2026-12-08, user-supplied 416-char token)
+
+Environment: token provided through `RUSTIFY_SPOTIFY_TOKEN` only; value never
+printed, persisted or committed. Stable asset-server port 20518 (new default)
+so WebView2's HTTP cache cannot replay CORS headers minted for a previous
+origin (the first run showed exactly that: cac`Access-Control-Allow-Origin`
+from port 9269 blocking origin 3932).
+
+What changed versus the anonymous/dummy runs:
+- `AccessTokenClient/getToken` calls dropped from a retry storm (11-23) to 2.
+- The dealer no longer answers `HTTP Authentication failed` (dummy-token 401);
+  WebView2 logs a single `net::ERR_CONNECTION_CLOSED` and the transport then
+  runs as "authenticated browser transport". Whether Spotify fully accepted
+  the socket cannot be proven from the shell (a direct CLI probe fails at TLS),
+  but the 401 loop is gone.
+- The player still shows its error boundary; the failure moved to the network
+  and host layers below.
+
+Remaining failures observed (console, WebView2 126):
+
+| failure | detail |
+| --- | --- |
+| spclient preflight | `https://spclient.wg.spotify.com/gander/v2/GetUserHasUnreadNotification` - "Response to preflight request doesn't pass access control check"; related OPTIONS requests return 405 |
+| spclient CORS | `https://spclient.wg.spotify.com/ads/v2/config` rejected until the fixed port removed the stale cached ACAO |
+| HTTP 400 | two spclient requests rejected with 400 (context-dependent) |
+| blank URL | `Request URL cannot be blank.` - DesktopRemoteConfig responses still stubs |
+| event bus | `TypeError: this.send is not a function` and `UNKNOWN_OWNER` event rejections from the core coordinator/video coordinator |
+
+Interpretation: Spotify's spclient does not allow a `http://127.0.0.1` origin
+to pass a CORS preflight even though it echoes ACAO on some simple GETs. A
+desktop CEF host never needs CORS because it speaks to spclient from native
+code. The XPUI bundle in WebView2 uses its browser fetch transport, so the
+local origin is the problem, not the token.
+
+Next milestone recommendation: a loopback spclient proxy. Rewrite
+`spclient.wg.spotify.com` fetch/XHR calls in the init script to
+`http://127.0.0.1:20518/__spclient/...` and forward them server-side with the
+page's own `Authorization` header (and all other headers) to the real host.
+That is same-origin for the page, uses the user's own token, adds no
+credentials and bypasses nothing. Only after that can the remaining 400s and
+the ProductState/RemoteConfig response requirements be characterized.

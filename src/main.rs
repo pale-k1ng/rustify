@@ -15,7 +15,7 @@ fn main() -> io::Result<()> {
     }
 
     let cfg = Config::new(opts.root)?;
-    let running = server::spawn(cfg)?;
+    let running = server::spawn_on(cfg, opts.port)?;
     println!("rustify serving {}", running.url());
 
     if opts.no_window {
@@ -37,10 +37,13 @@ fn main() -> io::Result<()> {
     })
 }
 
+const DEFAULT_PORT: u16 = 20518;
+
 struct Args {
     root: PathBuf,
     no_window: bool,
     desktop_mode: bool,
+    port: u16,
 }
 
 fn parse_args() -> io::Result<Args> {
@@ -50,6 +53,7 @@ fn parse_args() -> io::Result<Args> {
         .unwrap_or_else(|| PathBuf::from("assets"));
     let mut no_window = false;
     let mut desktop_mode = true;
+    let mut port = DEFAULT_PORT as u32;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -61,8 +65,18 @@ fn parse_args() -> io::Result<Args> {
             }
             "--no-window" => no_window = true,
             "--web-mode" => desktop_mode = false,
+            "--port" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--port needs a number")
+                })?;
+                port = value.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--port must be 0-65535")
+                })?;
+            }
             "-h" | "--help" => {
-                println!("usage: rustify [--root <asset-dir>] [--no-window] [--web-mode]");
+                println!(
+                    "usage: rustify [--root <asset-dir>] [--no-window] [--web-mode] [--port <0-65535>]"
+                );
                 std::process::exit(0);
             }
             other => {
@@ -77,6 +91,7 @@ fn parse_args() -> io::Result<Args> {
         root,
         no_window,
         desktop_mode,
+        port: port as u16,
     })
 }
 

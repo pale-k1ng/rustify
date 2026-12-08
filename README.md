@@ -62,9 +62,10 @@ full auth, Esperanto RPC and playback/DRM investigation.
 ## Build and run
 
 ```bash
-cargo run -- --root assets   # opens the rustify window
+cargo run -- --root assets   # opens the rustify window (port 20518)
 cargo run -- --root assets --web-mode   # serve only
 cargo run -- --root assets --no-window  # serve only
+cargo run -- --root assets --port 0     # ephemeral port override
 ```
 
 ## Tests

@@ -16,14 +16,15 @@ The original artifact is a shipped, minified web bundle (not source code).
 
 ## Current status
 
-The shell boots, serves the bundle and completes the native-service handshake
-(`DesktopPlatformInfo`, `HostsProvider`, device/prefs stubs). Requests go out
-through WebView2's own network stack, so Spotify endpoints are reached exactly
-as the original desktop host reaches them. The player then stops at its own
-error boundary because the dealer transport needs a genuine Spotify access
-token (login5). Full parity (login, browse, playback) requires Spotify's
-proprietary authentication and DRM and is out of scope; see the gap report in
-`docs/PROGRESS.md`.
+The shell boots and **the real XPUI UI renders**: navigation, search, library,
+home and the player bar. The host implements both native bindings the bundle
+requires (Esperanto protobuf RPC and the Cosmos JSON transport, including
+`sp://` desktop services) plus Prefs/ProductState stores. Content stays
+skeleton-loaded until a valid Spotify access token is supplied; an expired
+token shows a rustify notice explaining how to refresh it. Login, token
+refresh and DRM licensing remain Spotify-proprietary; see
+`docs/HOST_CONTRACT.md` for the full host contract and `docs/PROGRESS.md` for
+the gap report.
 
 
 ## Scope and limitations
@@ -96,6 +97,8 @@ Tests are skipped automatically when `assets/` is absent.
 - `res/secret-icon.ico` - application/window icon
 - `tests/serve.rs` - HTTP conformance and byte-fidelity tests
 - `docs/PROGRESS.md` - milestone log, test results, known issues
+- `docs/HOST_CONTRACT.md` - native binding contract (Esperanto, Cosmos, sp://)
+- `docs/AUTH_AND_PLAYBACK.md` - auth, RPC map and playback/DRM findings
 
 
 

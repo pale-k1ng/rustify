@@ -63,7 +63,10 @@ pub fn run(opts: Options) -> ! {
         opts.data_dir.with_file_name("webview2-direct")
     };
     let mut context = WebContext::new(Some(profile_dir));
-    let mut init_script = format!("{ESPERANTO_SHIM}\n{}", session.init_script());
+    let mut init_script = format!(
+        "{ESPERANTO_SHIM}\n{COSMOS_SHIM}\n{}\n{SESSION_NOTICE_SHIM}",
+        session.init_script()
+    );
     if use_proxy {
         init_script.push_str(PROXY_SHIM);
     }
@@ -315,6 +318,151 @@ const PROXY_SHIM: &str = r#"
 })();
 "#;
 
+/// Spotify's desktop shell exposes a second native binding besides Esperanto:
+/// `sendCosmosRequest`/`cancelCosmosRequest` (xpui.js module 838). Most HTTP
+/// traffic - including the video coordinator's SUB stream - goes through it,
+/// and without the binding startup dies with `this.send is not a function`.
+/// The contract is JSON in (`{method, uri, headers, body}`) and JSON out
+/// (`{status, headers, body}` where body is the raw response text). Requests
+/// are issued from the page itself so they use WebView2's network stack.
+const COSMOS_SHIM: &str = r#"
+(() => {
+  if (window.sendCosmosRequest) return;
+  window.__rustify_cosmos = [];
+  let seq = 0;
+  const pending = new Map();
+  let clipboard = null;
+  // `sp://` URIs are native desktop services, not HTTP endpoints. SUB channels
+  // are push streams that stay open until the host has something to deliver.
+  const nativeCosmos = (method, uri, body) => {
+    if (!uri.startsWith("sp://")) return null;
+    const path = uri.slice(5);
+    if (method === "SUB") return "idle";
+    if (path.startsWith("desktop/v1/clipboard")) {
+      if (method === "PUT" || method === "POST") {
+        try { clipboard = JSON.parse(body); } catch (_) { clipboard = body; }
+        return { status: 200, body: "{}" };
+      }
+      return { status: 200, body: JSON.stringify({ data: clipboard }) };
+    }
+    if (path.startsWith("internal/v1/latest_messages")) return { status: 200, body: "[]" };
+    if (path.startsWith("desktop/v1/browse_for_folder")) {
+      return { status: 200, body: JSON.stringify({ path: null }) };
+    }
+    if (path.startsWith("auth/v1/session_transfer_token")) return { status: 501, body: "" };
+    return { status: 404, body: "" };
+  };
+  const record = (entry) => {
+    if (window.__rustify_cosmos.length < 400) window.__rustify_cosmos.push(entry);
+  };
+  window.sendCosmosRequest = function (options) {
+    const { request, persistent, onSuccess, onFailure } = options || {};
+    const id = ++seq;
+    let req;
+    try {
+      req = JSON.parse(request);
+    } catch (err) {
+      setTimeout(() => { try { onFailure(-1, "invalid cosmos request"); } catch (_) {} }, 0);
+      return id;
+    }
+    const method = String(req.method || "GET").toUpperCase();
+    const uri = String(req.uri || "");
+    const headers = req.headers || {};
+    const controller = new AbortController();
+    pending.set(id, controller);
+    record({
+      id,
+      method,
+      uri: uri.split("?")[0],
+      persistent: !!persistent,
+      hasAuth: !!(headers.authorization || headers.Authorization),
+      at: Date.now(),
+      status: "pending",
+    });
+    const entry = window.__rustify_cosmos[window.__rustify_cosmos.length - 1];
+    const native = nativeCosmos(method, uri, req.body);
+    if (native === "idle") {
+      if (entry) entry.status = "open";
+      return id;
+    }
+    if (native) {
+      if (entry) entry.status = native.status;
+      pending.delete(id);
+      setTimeout(() => {
+        try {
+          onSuccess(JSON.stringify({ status: native.status, headers: {}, body: native.body }));
+        } catch (_) {}
+      }, 0);
+      return id;
+    }
+    const init = {
+      method: method === "SUB" ? "GET" : method,
+      headers,
+      signal: controller.signal,
+    };
+    const body = req.body;
+    if (body !== undefined && body !== null && body !== "" &&
+        method !== "GET" && method !== "HEAD" && method !== "SUB") {
+      init.body = typeof body === "string" ? body : JSON.stringify(body);
+    }
+    (async () => {
+      try {
+        if (!uri) throw new Error("cosmos request without uri");
+        const response = await fetch(uri, init);
+        const text = await response.text();
+        const responseHeaders = {};
+        response.headers.forEach((value, key) => { responseHeaders[key] = value; });
+        if (entry) entry.status = response.status;
+        pending.delete(id);
+        onSuccess(JSON.stringify({ status: response.status, headers: responseHeaders, body: text }));
+      } catch (err) {
+        if (entry) entry.status = "error";
+        pending.delete(id);
+        try { onFailure(-1, String((err && err.message) || err)); } catch (_) {}
+      }
+    })();
+    return id;
+  };
+  window.cancelCosmosRequest = function (id) {
+    const controller = pending.get(id);
+    if (controller) {
+      controller.abort();
+      pending.delete(id);
+    }
+  };
+})();
+"#;
+
+/// Host-level notice shown only when the supplied session token is rejected by
+/// Spotify. Without it an expired token looks like a broken app: the bundle
+/// renders its skeleton loaders forever while every content request 401s.
+const SESSION_NOTICE_SHIM: &str = r#"
+(() => {
+  const token = (window.__rustify_session || {}).token;
+  if (!token) return;
+  const show = (status) => {
+    const el = document.createElement("div");
+    el.textContent = "rustify: Spotify rejected the session token (HTTP " + status +
+      "). Access tokens expire after ~1 hour - refresh RUSTIFY_SPOTIFY_TOKEN or the token file, then restart.";
+    el.setAttribute("style",
+      "position:fixed;top:10px;right:10px;z-index:2147483647;max-width:420px;" +
+      "display:block !important;visibility:visible !important;" +
+      "padding:10px 14px;border-radius:8px;background:#242424;color:#e8e8e8;" +
+      "font:12px/1.5 system-ui,sans-serif;border:1px solid #3a3a3a;cursor:pointer;" +
+      "box-shadow:0 4px 16px rgba(0,0,0,.5)");
+    el.title = "Click to dismiss";
+    el.addEventListener("click", () => el.remove());
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 20000);
+  };
+  setTimeout(() => {
+    fetch("https://api.spotify.com/v1/me", { headers: { Authorization: "Bearer " + token } })
+      .then((r) => { if ((r.status === 401 || r.status === 403) && document.body) show(r.status); })
+      .catch(() => {});
+  }, 4000);
+})();
+"#;
+
 /// The XPUI bundle calls native CEF bindings that Spotify's desktop shell
 /// installs (`xpui.js` `EsperantoTransport`). Without them startup throws
 /// before rendering. The shim reports an unsupported transport so callers can
@@ -369,6 +517,115 @@ const ESPERANTO_SHIM: &str = r#"
     return [new TextDecoder().decode(bytes), offset + 4 + len];
   };
 
+  // Generic protobuf field reader for request payloads (varint / length-delimited).
+  const fieldsOf = (bytes) => {
+    const out = [];
+    let pos = 0;
+    const varint = () => {
+      let value = 0, shift = 0;
+      while (pos < bytes.length) {
+        const b = bytes[pos++];
+        value |= (b & 127) << shift;
+        if (!(b & 128)) break;
+        shift += 7;
+      }
+      return value >>> 0;
+    };
+    while (pos < bytes.length) {
+      const key = varint();
+      const field = key >>> 3, wire = key & 7;
+      if (wire === 2) {
+        const len = varint();
+        out.push({ field, wire, bytes: bytes.subarray(pos, pos + len) });
+        pos += len;
+      } else if (wire === 0) {
+        out.push({ field, wire, value: varint() });
+      } else {
+        break;
+      }
+    }
+    return out;
+  };
+  const text = (bytes) => new TextDecoder().decode(bytes);
+  const keysOf = (payload) =>
+    fieldsOf(payload).filter((f) => f.field === 1 && f.wire === 2).map((f) => text(f.bytes));
+  const pairsOf = (payload) =>
+    fieldsOf(payload)
+      .filter((f) => f.field === 1 && f.wire === 2)
+      .map((f) => {
+        const inner = fieldsOf(f.bytes);
+        const k = inner.find((x) => x.field === 1 && x.wire === 2);
+        const v = inner.find((x) => x.field === 2 && x.wire === 2);
+        return [k ? text(k.bytes) : "", v ? text(v.bytes) : ""];
+      })
+      .filter(([k]) => k);
+
+  const load = (key, fallback) => {
+    try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch (_) { return fallback; }
+  };
+  const save = (key, value) => {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+  };
+  // Prefs value is a oneof {1: int64 number, 2: bool, 3: string}.
+  const prefs = load("rustify:prefs", { language: { string: "en" } });
+  const productValues = load("rustify:product-values", {});
+  const productOverrides = load("rustify:product-overrides", {});
+  const mergedProduct = () => Object.assign({}, productValues, productOverrides);
+
+  const streams = [];
+  const notify = (service, method, bytes) => {
+    for (const s of streams) {
+      if (s.service === service && s.method === method) {
+        try { s.onSuccess(new Uint8Array(bytes).buffer); } catch (_) {}
+      }
+    }
+  };
+  const prefValueBytes = (v) => {
+    if (!v) return [];
+    if (typeof v.string === "string") return str(3, v.string);
+    if (typeof v.bool === "boolean") return uint(2, v.bool ? 1 : 0);
+    if (typeof v.number === "number") return uint(1, v.number);
+    return [];
+  };
+  const prefsReply = (keys) => {
+    const names = keys && keys.length ? keys : Object.keys(prefs);
+    const out = [];
+    for (const k of names) {
+      const v = prefs[k];
+      if (v) out.push(...msg(1, [...str(1, k), ...msg(2, prefValueBytes(v))]));
+    }
+    return out;
+  };
+  const prefEntriesOf = (payload) =>
+    fieldsOf(payload)
+      .filter((f) => f.field === 1 && f.wire === 2)
+      .map((f) => {
+        const inner = fieldsOf(f.bytes);
+        const k = inner.find((x) => x.field === 1 && x.wire === 2);
+        const v = inner.find((x) => x.field === 2 && x.wire === 2);
+        if (!k) return null;
+        const value = {};
+        if (v) {
+          for (const g of fieldsOf(v.bytes)) {
+            if (g.field === 1 && g.wire === 0) value.number = g.value;
+            else if (g.field === 2 && g.wire === 0) value.bool = !!g.value;
+            else if (g.field === 3 && g.wire === 2) value.string = text(g.bytes);
+          }
+        }
+        return [text(k.bytes), value];
+      })
+      .filter(Boolean);
+  const productReply = (keys) => {
+    const all = mergedProduct();
+    const names = keys && keys.length ? keys : Object.keys(all);
+    const out = [];
+    for (const k of names) {
+      const v = all[k];
+      if (typeof v === "string") out.push(...msg(1, [...str(1, k), ...str(2, v)]));
+    }
+    return out;
+  };
+
   const randomHex = () => {
     const bytes = new Uint8Array(16);
     (window.crypto || {}).getRandomValues ? window.crypto.getRandomValues(bytes) : bytes.fill(1);
@@ -403,8 +660,10 @@ const ESPERANTO_SHIM: &str = r#"
     ...str(10, "Windows"),
     ...str(11, ""),
   ];
+  // Hosts must carry their scheme: the bundle only strips the ":443" suffix
+  // (xpui.js endpoint resolution), so a bare host becomes a relative URL.
   const hosts = (serviceType) =>
-    str(1, serviceType === 1 ? "wss://dealer.g2.spotify.com:443" : "spclient.wg.spotify.com:443");
+    str(1, serviceType === 1 ? "wss://dealer.g2.spotify.com:443" : "https://spclient.wg.spotify.com:443");
 
   window.executeEsperantoCall = function (options) {
     window.__rustify_calls++;
@@ -435,6 +694,8 @@ const ESPERANTO_SHIM: &str = r#"
         }
       }
 
+      const short = service.slice(service.lastIndexOf(".") + 1);
+      const keys = keysOf(payload);
       if (service.endsWith("DesktopPlatformInfo") && method === "GetPlatformInfo") {
         reply = platformInfo;
       } else if (service.endsWith("HostsProvider") && method === "host") {
@@ -444,6 +705,41 @@ const ESPERANTO_SHIM: &str = r#"
         reply = tokenReply();
       } else if (service.endsWith("DesktopLogin") && method === "GetSessionState") {
         reply = sessionReply();
+      } else if (short === "Prefs") {
+        if (method === "Get") {
+          reply = prefsReply(keys);
+        } else if (method === "GetAll") {
+          reply = prefsReply([]);
+        } else if (method === "Sub" || method === "SubAll") {
+          reply = prefsReply(method === "SubAll" ? [] : keys);
+          streams.push({ service, method, onSuccess });
+        } else if (method === "Set" || method === "Create") {
+          const entries = prefEntriesOf(payload);
+          for (const [k, v] of entries) prefs[k] = v;
+          save("rustify:prefs", prefs);
+          reply = prefsReply(entries.map(([k]) => k));
+          notify(service, "Sub", prefsReply([]));
+          notify(service, "SubAll", prefsReply([]));
+        }
+      } else if (short === "ProductState") {
+        if (method === "GetValues") {
+          reply = productReply(keys);
+        } else if (method === "SubValues") {
+          reply = productReply(keys);
+          streams.push({ service, method, onSuccess });
+        } else if (method === "PutValues" || method === "PutValuesSync") {
+          for (const [k, v] of pairsOf(payload)) productValues[k] = v;
+          save("rustify:product-values", productValues);
+          notify(service, "SubValues", productReply([]));
+        } else if (method === "PutOverridesValues") {
+          for (const [k, v] of pairsOf(payload)) productOverrides[k] = v;
+          save("rustify:product-overrides", productOverrides);
+          notify(service, "SubValues", productReply([]));
+        } else if (method === "DelOverridesValues") {
+          for (const k of keys) delete productOverrides[k];
+          save("rustify:product-overrides", productOverrides);
+          notify(service, "SubValues", productReply([]));
+        }
       }
     } catch (err) {
       label = "? decode:" + String(err);

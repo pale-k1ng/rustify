@@ -174,3 +174,32 @@ Known issues:
 - needs a freshly issued access token (~1 h lifetime) to proceed
 - `this.send is not a function`, UNKNOWN_OWNER event rejections, one 405 from
   a local request, ProductState/RemoteConfig read stubs still open
+
+## M4 - past the error boundary: Cosmos binding + native stores (done)
+
+Done:
+- implemented `sendCosmosRequest`/`cancelCosmosRequest` (the second native
+  binding; its absence was the fatal `this.send is not a function` crash):
+  JSON contract, https via page fetch, `sp://` native services, idle SUB
+  push channels, cancel support
+- fixed `HostsProvider/host` to include the URL scheme (bundle strips only
+  `:443`); removes the local 405 on remote-config-resolver
+- implemented Prefs and ProductState with their real protobuf shapes,
+  persistent stores and Sub/SubValues notifications
+- added `RUSTIFY_LOG_REQUESTS=1` server request logging
+- added a dismissible rustify notice when the supplied token is rejected
+  (401/403), so an expired token no longer looks like a broken app
+- documented the complete host contract in `docs/HOST_CONTRACT.md`
+
+Test results (2026-12-08):
+- build clean; 6 unit + 8 integration tests pass
+- UI smoke test: real Spotify UI renders (nav/search/library/home/player bar);
+  exceptions down from 70 to ~10, all remaining ones credential-gated
+- Cosmos traffic: 27 requests, SUB channels open, no fetch errors
+- local server sees only `GET /` (405 gone); screenshots in target/ui-*.png
+
+Known issues:
+- content stays skeleton-loaded until a valid access token is supplied
+  (current environment token is expired; dealer 401 loop)
+- token refresh still deliberately not implemented
+- `sp://desktop/v1/browse_for_folder` returns null path (no native picker)

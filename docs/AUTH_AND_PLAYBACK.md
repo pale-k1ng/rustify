@@ -261,3 +261,30 @@ page's own `Authorization` header (and all other headers) to the real host.
 That is same-origin for the page, uses the user's own token, adds no
 credentials and bypasses nothing. Only after that can the remaining 400s and
 the ProductState/RemoteConfig response requirements be characterized.
+
+## 8. M4 - why the app never got past the error boundary (fixed)
+
+Root cause found by capturing exception stacks from the running page: the
+bundle expects a **second** native binding, `window.sendCosmosRequest` /
+`cancelCosmosRequest` (xpui.js module 838). Without it the video coordinator's
+SUB subscription throws `this.send is not a function`, which trips the React
+error boundary. Implementing the Cosmos contract (JSON request/response,
+`sp://` native services, idle SUB push channels) took the app from the error
+screen to the real UI: navigation, search, library, home and the player bar
+render (skeleton content while unauthenticated).
+
+Second fix: `HostsProvider/host` must return the webgate host **with** its
+scheme. The bundle only strips `:443`, so a bare hostname produced the
+scheme-less relative URL `POST /spclient.wg.spotify.comremote-config-resolver/
+v3/unauth/configuration` against the local server (405).
+
+Also implemented with their real protobuf shapes: `Prefs` (Get/GetAll/Sub/
+SubAll/Set/Create, oneof value {number,bool,string}) and `ProductState`
+(GetValues/SubValues/Put*/DelOverridesValues, key/value pairs) with persistent
+stores and stream notifications.
+
+Remaining failures are all credential-gated (dealer 401, static-token refresh,
+UNKNOWN_OWNER analytics, blank-URL from a 401ed config fetch). A rustify notice
+now explains an expired token instead of leaving silent skeleton loaders.
+
+Full binding reference: `docs/HOST_CONTRACT.md`.

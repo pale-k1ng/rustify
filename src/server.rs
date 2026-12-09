@@ -138,6 +138,9 @@ enum Route {
 }
 
 fn dispatch(request: Request, cfg: &Config) -> io::Result<()> {
+    if std::env::var_os("RUSTIFY_LOG_REQUESTS").is_some() {
+        eprintln!("request: {} {}", request.method().as_str(), request.url());
+    }
     if request.url().starts_with("/__proxy/") {
         return handle_proxy(request);
     }

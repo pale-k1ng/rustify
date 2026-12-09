@@ -160,3 +160,23 @@ elements.
 - dealer push payloads, ProductState values derived from a real session.
 - DRM license acquisition for playback.
 - `sp://auth/v1/session_transfer_token` (needs a live login5 session).
+## 9. Login flow (M5, WIP)
+
+- `GET /__session` (loopback only) returns `{token, username, expiresAt,
+  loginError, loginUrl}` with `Cache-Control: no-store`. The page init script
+  reads it synchronously into `window.__rustify_session`.
+- Login overlay (app origin only) offers `loginUrl` =
+  `https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F`.
+  Spotify's OAuth `/authorize` is currently broken server-side (rejects its
+  own web-player redirect_uri), so the first-party continue flow is used.
+- Navigation handler: visiting `accounts.spotify.com` arms `login_pending`;
+  landing on `open.spotify.com` while armed sends `CaptureSession` to the
+  event loop, which evaluates `session::capture_script(nonce)`.
+- Capture script hooks `window.fetch` on the web player origin, takes bearer
+  tokens from the player's own requests, verifies with `/v1/me` (401/403 =
+  anonymous, keep watching; 429 = honour Retry-After), then posts
+  `{type:"spotify-session", nonce, token, username, refresh, expiresIn}` over
+  `window.ipc`. The host checks the nonce, saves the session, reloads the app.
+- `expiresIn: 0` means unknown expiry (opaque tokens); the session notice and
+  re-login overlay cover later rejection.
+- Credentials never enter the repository, logs, or test output.

@@ -10,11 +10,13 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::session::{Session, SharedSession};
 
 const WORKER_THREADS: usize = 4;
 const INDEX_FILE: &str = "index.html";
@@ -24,6 +26,8 @@ pub struct Config {
     pub root: PathBuf,
     pub cache_control_static: String,
     pub cache_control_html: String,
+    pub session: SharedSession,
+    pub login_url: String,
 }
 
 impl Config {
@@ -40,7 +44,15 @@ impl Config {
             root,
             cache_control_static: "public, max-age=3600".into(),
             cache_control_html: "no-cache".into(),
+            session: Arc::new(Mutex::new(Session::default())),
+            login_url: String::new(),
         })
+    }
+
+    pub fn with_session(mut self, session: SharedSession, login_url: String) -> Self {
+        self.session = session;
+        self.login_url = login_url;
+        self
     }
 }
 
@@ -141,6 +153,9 @@ fn dispatch(request: Request, cfg: &Config) -> io::Result<()> {
     if std::env::var_os("RUSTIFY_LOG_REQUESTS").is_some() {
         eprintln!("request: {} {}", request.method().as_str(), request.url());
     }
+    if request.url().split(['?', '#']).next() == Some("/__session") {
+        return respond_session(request, cfg);
+    }
     if request.url().starts_with("/__proxy/") {
         return handle_proxy(request);
     }
@@ -165,6 +180,28 @@ fn dispatch(request: Request, cfg: &Config) -> io::Result<()> {
         Route::NotFound => respond_text(request, 404, "not found"),
         Route::BadRequest => respond_text(request, 400, "bad request"),
     }
+}
+
+/// Loopback-only session bootstrap for the page's initialization script.
+/// Served from memory (or the local session file), never from the asset root.
+fn respond_session(request: Request, cfg: &Config) -> io::Result<()> {
+    let method = request.method().clone();
+    if !(method == Method::Get || method == Method::Head) {
+        return respond_text(request, 405, "method not allowed");
+    }
+    let session = cfg.session.lock().unwrap();
+    let body = serde_json::json!({
+        "token": session.token,
+        "username": session.username,
+        "expiresAt": session.expires_at,
+        "loginError": session.login_error,
+        "loginUrl": cfg.login_url,
+    })
+    .to_string();
+    let response = Response::from_string(body)
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"));
+    finish(request, response)
 }
 
 fn handle_proxy(mut request: Request) -> io::Result<()> {

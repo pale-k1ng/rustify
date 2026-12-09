@@ -1,8 +1,10 @@
 use std::env;
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use rustify::server::{self, Config};
+use rustify::session;
 use rustify::shell;
 
 fn main() -> io::Result<()> {
@@ -14,7 +16,13 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    let cfg = Config::new(opts.root)?;
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir)?;
+    let session_path = session::session_path(&data_dir);
+    let shared = Arc::new(Mutex::new(session::load(&session_path)));
+
+    let cfg = Config::new(opts.root)?
+        .with_session(shared.clone(), session::LOGIN_URL.to_string());
     let running = server::spawn_on(cfg, opts.port)?;
     println!("rustify serving {}", running.url());
 
@@ -28,12 +36,12 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let data_dir = data_dir();
-    std::fs::create_dir_all(&data_dir)?;
     shell::run(shell::Options {
         url: running.url(),
         desktop_mode: opts.desktop_mode,
         data_dir,
+        session: shared,
+        session_path,
     })
 }
 

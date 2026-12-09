@@ -2,19 +2,36 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
 
+use crate::session::{self, SharedSession};
+
 pub struct Options {
     pub url: String,
     pub desktop_mode: bool,
     pub data_dir: PathBuf,
+    pub session: SharedSession,
+    pub session_path: PathBuf,
+}
+
+enum UserEvent {
+    CaptureSession,
+    SessionReady {
+        token: String,
+        username: String,
+        refresh: String,
+        expires_in: u64,
+    },
+    LoginError(String),
 }
 
 /// User agent that makes the bundle select its Desktop runtime branch
@@ -27,7 +44,8 @@ pub fn desktop_user_agent(version: &str) -> String {
 }
 
 pub fn run(opts: Options) -> ! {
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
     let state = WindowState::load(&opts.data_dir);
     let mut builder = WindowBuilder::new()
         .with_title("rustify")
@@ -45,9 +63,8 @@ pub fn run(opts: Options) -> ! {
         .data_dir
         .parent()
         .map(|dir| dir.join("window-state.txt"));
-    let session = SessionConfig::from_env();
-    if session.token.is_some() {
-        println!("rustify: spotify session loaded from the environment (not persisted)");
+    if !opts.session.lock().unwrap().token.is_empty() {
+        println!("rustify: spotify session present (environment or local login)");
     }
     // Direct mode (default): requests leave through WebView2's own network
     // stack with web security off, so Spotify endpoints see a Chrome client
@@ -64,8 +81,7 @@ pub fn run(opts: Options) -> ! {
     };
     let mut context = WebContext::new(Some(profile_dir));
     let mut init_script = format!(
-        "{ESPERANTO_SHIM}\n{COSMOS_SHIM}\n{}\n{SESSION_NOTICE_SHIM}",
-        session.init_script()
+        "{SESSION_SHIM}\n{ESPERANTO_SHIM}\n{COSMOS_SHIM}\n{SESSION_NOTICE_SHIM}\n{LOGIN_OVERLAY_SHIM}"
     );
     if use_proxy {
         init_script.push_str(PROXY_SHIM);
@@ -78,11 +94,52 @@ pub fn run(opts: Options) -> ! {
          --autoplay-policy=no-user-gesture-required \
          --disable-web-security --disable-site-isolation-trials"
     };
+    let nonce = session::new_nonce();
+    let login_pending = Arc::new(AtomicBool::new(false));
+    let nav_proxy = proxy.clone();
+    let nav_pending = login_pending.clone();
+    let ipc_proxy = proxy.clone();
+    let ipc_nonce = nonce.clone();
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(&init_script)
         .with_additional_browser_args(browser_args)
-        .with_navigation_handler(|url| {
+        .with_navigation_handler(move |url| {
+            // Landing on the web player after visiting accounts means the
+            // first-party login flow finished (or a remember-me session was
+            // picked up). The host then reads the session from the player's
+            // own traffic. Without the accounts visit this is just a restored
+            // tab or stray navigation and must not start a capture.
+            if url.starts_with("https://accounts.spotify.com/") {
+                nav_pending.store(true, Ordering::SeqCst);
+            }
+            if url.starts_with(session::WEB_PLAYER_ORIGIN) && nav_pending.load(Ordering::SeqCst) {
+                let _ = nav_proxy.send_event(UserEvent::CaptureSession);
+            }
             url.starts_with("http://") || url.starts_with("https://") || url.starts_with("about:")
+        })
+        .with_ipc_handler(move |request| {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(request.body()) else {
+                return;
+            };
+            if value["nonce"].as_str() != Some(ipc_nonce.as_str()) {
+                return;
+            }
+            let event = match value["type"].as_str().unwrap_or("") {
+                "spotify-session" => UserEvent::SessionReady {
+                    token: value["token"].as_str().unwrap_or("").to_string(),
+                    username: value["username"].as_str().unwrap_or("").to_string(),
+                    refresh: value["refresh"].as_str().unwrap_or("").to_string(),
+                    expires_in: value["expiresIn"].as_u64().unwrap_or(3600),
+                },
+                "login-error" => UserEvent::LoginError(
+                    value["message"]
+                        .as_str()
+                        .unwrap_or("unknown login error")
+                        .to_string(),
+                ),
+                _ => return,
+            };
+            let _ = ipc_proxy.send_event(event);
         })
         .with_new_window_req_handler(|url, _features| {
             open_external(&url);
@@ -94,12 +151,50 @@ pub fn run(opts: Options) -> ! {
         builder = builder.with_user_agent(desktop_user_agent(&version));
     }
 
-    let _webview = builder.build(&window).expect("failed to create webview");
-    _webview.load_url(&opts.url).expect("failed to load app");
+    let webview = builder.build(&window).expect("failed to create webview");
+    webview.load_url(&opts.url).expect("failed to load app");
 
+    let app_url = opts.url.clone();
+    let shared = opts.session.clone();
+    let session_path = opts.session_path.clone();
+    let loop_pending = login_pending.clone();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::CaptureSession => {
+                    let _ = webview.evaluate_script(&session::capture_script(&nonce));
+                }
+                UserEvent::SessionReady {
+                    token,
+                    username,
+                    refresh,
+                    expires_in,
+                } => {
+                    let mut session = shared.lock().unwrap();
+                    session.token = token;
+                    session.username = username;
+                    session.refresh_token = refresh;
+                    // Opaque tokens carry no expiry; 0 means "unknown".
+                    session.expires_at = if expires_in > 0 {
+                        session::now_secs() + expires_in
+                    } else {
+                        0
+                    };
+                    session.login_error.clear();
+                    session::save(&session_path, &session);
+                    drop(session);
+                    loop_pending.store(false, Ordering::SeqCst);
+                    println!("rustify: spotify login completed");
+                    let _ = webview.load_url(&app_url);
+                }
+                UserEvent::LoginError(message) => {
+                    eprintln!("rustify: login failed: {message}");
+                    loop_pending.store(false, Ordering::SeqCst);
+                    shared.lock().unwrap().login_error = message;
+                    let _ = webview.load_url(&app_url);
+                }
+            },
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -221,57 +316,95 @@ fn focus_existing_window() {
     }
 }
 
-/// Optional account session supplied by the user at runtime through the
-/// environment. Nothing is written to disk or the repository; when absent the
-/// host behaves as an anonymous client (the status quo).
-struct SessionConfig {
-    token: Option<String>,
-    username: Option<String>,
-}
-
-impl SessionConfig {
-    fn from_env() -> Self {
-        fn read(name: &str) -> Option<String> {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        }
-        let token = read("RUSTIFY_SPOTIFY_TOKEN").or_else(|| {
-            let path = read("RUSTIFY_SPOTIFY_TOKEN_FILE")?;
-            let text = fs::read_to_string(path).ok()?;
-            let token = text.trim().to_string();
-            (!token.is_empty()).then_some(token)
-        });
-        Self {
-            token,
-            username: read("RUSTIFY_SPOTIFY_USERNAME"),
-        }
+/// Fetches the host-held session from the loopback server before the bundle
+/// runs. Synchronous XHR keeps `window.__rustify_session` ready for every
+/// other shim and for XPUI's own token bootstrap. Guarded to the app origin:
+/// the same init script also runs on Spotify's login pages, where it must be
+/// a no-op so no session data ever reaches those origins.
+const SESSION_SHIM: &str = r#"
+(() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
+  window.__rustify_session = { token: "", username: "", expiresAt: 0, loginError: "", loginUrl: "" };
+  try {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "/__session", false);
+    xhr.send();
+    if (xhr.status === 200) {
+      const s = JSON.parse(xhr.responseText);
+      window.__rustify_session = {
+        token: s.token || "",
+        username: s.username || "",
+        expiresAt: s.expiresAt || 0,
+        loginError: s.loginError || "",
+        loginUrl: s.loginUrl || "",
+      };
     }
+  } catch (_) {}
+})();
+"#;
 
-    fn init_script(&self) -> String {
-        format!(
-            "window.__rustify_session = {{ token: {}, username: {} }};",
-            js_string(self.token.as_deref().unwrap_or("")),
-            js_string(self.username.as_deref().unwrap_or("")),
-        )
+/// Login screen shown over the XPUI skeleton when no session token exists.
+/// The button navigates the WebView to Spotify's real accounts login; the
+/// host intercepts the OAuth redirect, exchanges the code, and reloads the
+/// app with a live session.
+const LOGIN_OVERLAY_SHIM: &str = r#"
+(() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
+  const s = window.__rustify_session || {};
+  let dismissed = false;
+  const build = () => {
+    if (dismissed || document.getElementById("__rustify_login") || !document.body) return;
+    const overlay = document.createElement("div");
+    overlay.id = "__rustify_login";
+    overlay.setAttribute("style",
+      "position:fixed;inset:0;z-index:2147483646;display:flex !important;" +
+      "visibility:visible !important;align-items:center;justify-content:center;" +
+      "background:rgba(0,0,0,.72)");
+    const card = document.createElement("div");
+    card.setAttribute("style",
+      "width:340px;padding:32px 28px;border-radius:12px;background:#181818;" +
+      "border:1px solid #333;color:#fff;font:14px/1.5 system-ui,sans-serif;" +
+      "text-align:center;box-shadow:0 12px 48px rgba(0,0,0,.6)");
+    const title = document.createElement("div");
+    title.textContent = "rustify";
+    title.setAttribute("style", "font-size:24px;font-weight:700;margin-bottom:6px");
+    const sub = document.createElement("div");
+    sub.textContent = "Log in to load your library, playlists and playback.";
+    sub.setAttribute("style", "color:#b3b3b3;margin-bottom:20px;font-size:13px");
+    card.appendChild(title);
+    card.appendChild(sub);
+    if (s.loginError) {
+      const err = document.createElement("div");
+      err.textContent = s.loginError;
+      err.setAttribute("style", "color:#f15e6c;font-size:12px;margin-bottom:14px;word-break:break-word");
+      card.appendChild(err);
     }
-}
-
-fn js_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+    const login = document.createElement("button");
+    login.textContent = "Log in with Spotify";
+    login.setAttribute("style",
+      "display:block;width:100%;padding:12px;border:none;border-radius:999px;" +
+      "background:#1db954;color:#000;font-weight:700;font-size:14px;cursor:pointer");
+    login.addEventListener("click", () => { if (s.loginUrl) location.href = s.loginUrl; });
+    const skip = document.createElement("button");
+    skip.textContent = "Continue without logging in";
+    skip.setAttribute("style",
+      "display:block;width:100%;margin-top:10px;padding:10px;border:none;" +
+      "background:transparent;color:#b3b3b3;font-size:12px;cursor:pointer;text-decoration:underline");
+    skip.addEventListener("click", () => { dismissed = true; overlay.remove(); });
+    card.appendChild(login);
+    card.appendChild(skip);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  };
+  window.__rustify_show_login = () => { dismissed = false; build(); };
+  const usable = s.token && (!s.expiresAt || s.expiresAt * 1000 > Date.now());
+  if (usable) return;
+  if (document.body) build();
+  else document.addEventListener("DOMContentLoaded", build);
+  setTimeout(build, 1500);
+  setTimeout(build, 4000);
+})();
+"#;
 
 /// Routes Spotify HTTP endpoints through the loopback proxy. A native host
 /// talks to these endpoints without CORS; the WebView page cannot, so the
@@ -280,6 +413,7 @@ fn js_string(value: &str) -> String {
 /// unchanged; nothing is logged.
 const PROXY_SHIM: &str = r#"
 (() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
   const routes = [
     ["https://spclient.wg.spotify.com/", "/__proxy/spclient/"],
     ["https://api.spotify.com/", "/__proxy/api/"],
@@ -327,6 +461,7 @@ const PROXY_SHIM: &str = r#"
 /// are issued from the page itself so they use WebView2's network stack.
 const COSMOS_SHIM: &str = r#"
 (() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
   if (window.sendCosmosRequest) return;
   window.__rustify_cosmos = [];
   let seq = 0;
@@ -438,12 +573,13 @@ const COSMOS_SHIM: &str = r#"
 /// renders its skeleton loaders forever while every content request 401s.
 const SESSION_NOTICE_SHIM: &str = r#"
 (() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
   const token = (window.__rustify_session || {}).token;
   if (!token) return;
   const show = (status) => {
     const el = document.createElement("div");
     el.textContent = "rustify: Spotify rejected the session token (HTTP " + status +
-      "). Access tokens expire after ~1 hour - refresh RUSTIFY_SPOTIFY_TOKEN or the token file, then restart.";
+      "). It has probably expired - restart rustify and log in again.";
     el.setAttribute("style",
       "position:fixed;top:10px;right:10px;z-index:2147483647;max-width:420px;" +
       "display:block !important;visibility:visible !important;" +
@@ -457,7 +593,12 @@ const SESSION_NOTICE_SHIM: &str = r#"
   };
   setTimeout(() => {
     fetch("https://api.spotify.com/v1/me", { headers: { Authorization: "Bearer " + token } })
-      .then((r) => { if ((r.status === 401 || r.status === 403) && document.body) show(r.status); })
+      .then((r) => {
+        if ((r.status === 401 || r.status === 403) && document.body) {
+          show(r.status);
+          if (window.__rustify_show_login) window.__rustify_show_login();
+        }
+      })
       .catch(() => {});
   }, 4000);
 })();
@@ -470,6 +611,7 @@ const SESSION_NOTICE_SHIM: &str = r#"
 /// proprietary gateway and authentication.
 const ESPERANTO_SHIM: &str = r#"
 (() => {
+  if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
   window.__rustify_init = "ok";
   window.__rustify_calls = 0;
   window.__rustify_log = [];

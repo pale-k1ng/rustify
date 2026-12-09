@@ -1,5 +1,14 @@
 # rustify
 
+# WORK IN PROGRESS
+# WORK IN PROGRESS
+# WORK IN PROGRESS
+
+**THIS PROJECT IS NOT FINISHED. IT IS AN ACTIVE WORK IN PROGRESS.**
+**Expect broken paths, missing features and rough edges. Login, token
+refresh and playback are still being worked on. Do not treat this as a
+release.**
+
 A lightweight Rust host for the Spotify XPUI web-player bundle.
 
 The original artifact is a shipped, minified web bundle (not source code).
@@ -19,12 +28,11 @@ The original artifact is a shipped, minified web bundle (not source code).
 The shell boots and **the real XPUI UI renders**: navigation, search, library,
 home and the player bar. The host implements both native bindings the bundle
 requires (Esperanto protobuf RPC and the Cosmos JSON transport, including
-`sp://` desktop services) plus Prefs/ProductState stores. Content stays
-skeleton-loaded until a valid Spotify access token is supplied; an expired
-token shows a rustify notice explaining how to refresh it. Login, token
-refresh and DRM licensing remain Spotify-proprietary; see
-`docs/HOST_CONTRACT.md` for the full host contract and `docs/PROGRESS.md` for
-the gap report.
+`sp://` desktop services) plus Prefs/ProductState stores. An in-app login
+screen (WIP) hands off to Spotify's own web login and adopts the resulting
+session; without a session, content stays skeleton-loaded. Token refresh and
+DRM licensing remain Spotify-proprietary; see `docs/HOST_CONTRACT.md` for the
+full host contract and `docs/PROGRESS.md` for the gap report.
 
 
 ## Scope and limitations
@@ -47,10 +55,15 @@ powershell -ExecutionPolicy Bypass -File scripts/sync-assets.ps1
 scripts/sync-assets.sh
 ```
 
-## Runtime session token (optional)
+## Login and runtime session (WIP)
 
-Spotify login itself is proprietary (native login5), so rustify accepts a
-token you supply at runtime - nothing is written to disk or the repository:
+The app shows a rustify login screen when no session is present. "Log in with
+Spotify" opens Spotify's own accounts login in the same window; after login
+the host adopts the web player's session token and reloads the UI. The session
+is stored only in `%LOCALAPPDATA%\rustify\session.json` - never in the
+repository, never in logs.
+
+A token you supply at runtime still overrides the stored login:
 
 ```powershell
 $env:RUSTIFY_SPOTIFY_TOKEN = "<your access token>"
@@ -66,8 +79,8 @@ $env:RUSTIFY_SPOTIFY_TOKEN_FILE = "$env:TEMP\spotify-token.txt"
 cargo run -- --root assets
 ```
 
-Without it the app stays anonymous. See `docs/AUTH_AND_PLAYBACK.md` for the
-full auth, Esperanto RPC and playback/DRM investigation.
+Without a session the app shows its login screen. See `docs/AUTH_AND_PLAYBACK.md`
+for the full auth, Esperanto RPC and playback/DRM investigation.
 
 Set `RUSTIFY_PROXY=1` to route Spotify calls through the built-in loopback
 proxy instead of the direct WebView2 network path.

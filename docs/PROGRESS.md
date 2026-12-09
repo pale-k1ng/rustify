@@ -203,3 +203,42 @@ Known issues:
   (current environment token is expired; dealer 401 loop)
 - token refresh still deliberately not implemented
 - `sp://desktop/v1/browse_for_folder` returns null path (no native picker)
+
+## M5 - in-app login screen (WIP, checkpoint 2026-12-08)
+
+Goal: stop requiring a manually copied token. The app now shows its own login
+screen and adopts a Spotify session through Spotify's first-party web login.
+
+What landed:
+- `src/session.rs`: runtime session store (`%LOCALAPPDATA%\rustify\session.json`,
+  gitignored location, never logged), env overrides kept, and the login
+  capture script
+- login overlay shim: full-window rustify card with "Log in with Spotify" and
+  "Continue without logging in"; re-shown when a stored token is expired or
+  rejected
+- `/__session` loopback endpoint serves the in-memory session + login URL to
+  the page init script (synchronous XHR, app origin only)
+- login handoff: overlay -> `accounts.spotify.com/en/login?continue=...` ->
+  web player; the host navigation handler arms a capture only after an
+  accounts visit, then reads the bearer token from the player's own fetch
+  traffic and verifies it against `/v1/me` before adopting it
+- IPC messages carry a host-issued nonce; all shims are origin-guarded to
+  loopback so nothing runs on Spotify origins
+- removed the OAuth PKCE path: Spotify's `/authorize` currently rejects even
+  its own web-player redirect_uri ("redirect_uri: Not matching configuration"),
+  so the first-party continue flow is the reliable route
+
+Test results (2026-12-08):
+- build clean; 9 unit + 8 integration tests pass
+- login overlay renders and hands off to accounts.spotify.com correctly
+- remember-me sessions redirect straight back to the web player (no form)
+- web player traffic observed live: pathfinder/spclient 200s, user endpoints
+  authenticated, Widevine application-certificate requests visible
+
+Known issues (why this is WIP):
+- end-to-end token adoption not yet confirmed: `/v1/me` verification is
+  rate-limited (HTTP 429) from repeated probing, so the capture times out
+  before it can confirm a user token; needs a clean retry without probe load
+- Spotify web-player tokens are now opaque (not JWT), so expiry is unknown
+  until Spotify rejects the token; the notice + re-login path covers that
+- token refresh still deliberately not implemented
